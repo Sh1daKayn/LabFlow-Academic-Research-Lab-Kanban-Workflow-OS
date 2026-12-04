@@ -20,7 +20,6 @@ import { NewTaskModal } from '@/components/NewTaskModal';
 import { ResourceModal } from '@/components/ResourceModal';
 import { SettingsModal } from '@/components/SettingsModal';
 import { AdminPasswordModal } from '@/components/AdminPasswordModal';
-import { MemberRegisterModal } from '@/components/MemberRegisterModal';
 import { MyProfileModal } from '@/components/MyProfileModal';
 import { AIImportModal } from '@/components/AIImportModal';
 import { TaskDetailDrawer } from '@/components/TaskDetailDrawer';
@@ -29,6 +28,7 @@ import { FeatureGuideModal } from '@/components/FeatureGuideModal';
 import { OnboardingTour } from '@/components/OnboardingTour';
 import { ChecklistTemplateModal } from '@/components/ChecklistTemplateModal';
 import { ToastContainer } from '@/components/Toast';
+import { CommandPalette } from '@/components/CommandPalette';
 
 export const MainApp: React.FC = () => {
   const {
@@ -94,10 +94,10 @@ export const MainApp: React.FC = () => {
       <NewTaskModal />
       <DirectRequestModal />
       <ViewCustomizerModal />
+      <CommandPalette />
       <ResourceModal />
       <SettingsModal />
       <AdminPasswordModal />
-      <MemberRegisterModal />
       <MyProfileModal />
       <AIImportModal />
       <TaskLogicTreeModal />

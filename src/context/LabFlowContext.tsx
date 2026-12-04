@@ -23,11 +23,13 @@ import {
   LabResource,
   LabWorkspaceData,
   Language,
+  LiteratureItem,
   NotificationEventKind,
   NotificationSettings,
   Priority,
   ProjectItem,
   RequestVisibility,
+  ResourceMovement,
   ReverseDDLForm,
   StageConfig,
   StorageMode,
@@ -49,18 +51,18 @@ import {
   INITIAL_TASKS,
   LAB_MEMBERS,
 } from '@/data/mockData';
-import { en, LocaleTranslations } from '@/locales/en';
+import { en } from '@/locales/en';
 import { zh } from '@/locales/zh';
 import { triggerConfetti } from '@/utils/confetti';
 import { ParsedAIData } from '@/utils/aiDocumentParser';
 import { generateInitialsAvatar, getMemberDisplayName } from '@/utils/avatar';
 import { canViewDirectRequest, sanitizeDirectRequests } from '@/utils/directRequests';
 import {
-  getRoleDefaultTitles,
   localizeWorkspaceCollections,
   resolvePreferredLanguage,
 } from '@/utils/i18n';
-import { hashMemberPin, hasMemberPin, verifyMemberPin } from '@/utils/pin';
+import { hasMemberPin } from '@/utils/pin';
+import { mergeWorkspaceData } from '@/utils/workspaceMerge';
 import { sanitizeProjects } from '@/utils/projectAnalytics';
 import { resolveMemberDefaultView, sanitizePreferredViews } from '@/utils/viewPreferences';
 import {
@@ -71,6 +73,8 @@ import {
   sanitizeWeeklyTodos,
   syncTaskChecklistChangesToTodos,
 } from '@/utils/weeklyTodos';
+import { appendResourceMovement, sanitizeResourceMovements } from '@/utils/resourceMovements';
+import { sanitizeLiteratureItems } from '@/utils/literature';
 import {
   buildChecklistItemsFromTemplate,
   buildWeeklyTodosFromTemplate,
@@ -111,265 +115,24 @@ import { normalizeExternalUrl } from '@/utils/venues';
 import { sanitizeAssetLinks } from '@/utils/assets';
 import { ThemeContextType, ThemeProvider, useLabTheme } from '@/context/ThemeContext';
 import { ToastItem, UIContextType, UIProvider, useLabUI } from '@/context/UIContext';
+import type { LabDataContextType, SyncStatus } from '@/context/labDataContextType';
+import {
+  CACHE_KEYS,
+  clearCachedWorkspace,
+  saveRecoveryBackup,
+  serializeWorkspace,
+} from '@/context/workspaceCache';
 
 export type { ToastItem };
 export { useLabTheme, useLabUI };
 
-export type SyncStatus = 'idle' | 'syncing' | 'synced' | 'offline';
+export type { SyncStatus } from '@/context/labDataContextType';
 
-interface LabDataContextType {
-  // Locale & Translation
-  language: Language;
-  setLanguage: (lang: Language) => void;
-  t: LocaleTranslations;
-
-  // Storage & Sync Status
-  storageMode: StorageMode;
-  syncStatus: SyncStatus;
-  lastSyncError: string | null;
-  lastSyncedAt: string | null;
-  retryServerSync: () => Promise<boolean>;
-
-  // Stages
-  stages: StageConfig[];
-  addStage: (stage: StageConfig) => void;
-  updateStage: (stageId: string, updates: Partial<StageConfig>) => void;
-  deleteStage: (stageId: string) => void;
-  restoreDefaultStages: () => void;
-
-  // Target Venues
-  venues: VenuePreset[];
-  addVenue: (venue: VenuePreset) => void;
-  addVenues: (items: VenuePreset[]) => number;
-  updateVenue: (venueId: string, updates: Partial<VenuePreset>) => void;
-  deleteVenue: (venueId: string) => void;
-
-  // Outreach / Workshop Tracks
-  outreachTracks: string[];
-  addOutreachTrack: (trackName: string) => void;
-  removeOutreachTrack: (trackName: string) => void;
-
-  // Members & Current User
-  members: LabMember[];
-  currentUserId: string;
-  setCurrentUserId: (id: string) => void;
-  isHydrated: boolean;
-  isAuthenticatedSession: boolean;
-  loginAsMember: (
-    memberId: string,
-    pin: string,
-    newPinIfUnset?: string
-  ) => Promise<{ ok: boolean; error?: string }>;
-  logoutMember: () => void;
-  preferredViews: ViewMode[];
-  defaultView: ViewMode;
-  updateMyViewPreferences: (views: ViewMode[], defaultView: ViewMode) => void;
-  updateMyPin: (currentPin: string, nextPin: string) => { ok: boolean; error?: string };
-  addMember: (member: LabMember) => void;
-  updateMember: (id: string, updates: Partial<LabMember>) => void;
-  deleteMember: (id: string) => void;
-  mergeDuplicateMember: (sourceMemberId: string, targetMemberId: string) => void;
-
-  // Core Data
-  tasks: TaskItem[];
-  allTasksCount: number;
-  projects: ProjectItem[];
-  resources: LabResource[];
-  weeklyTodos: WeeklyTodoItem[];
-  directRequests: DirectRequest[];
-  pendingRequestsForMeCount: number;
-  allowPeerAcceptance: boolean;
-  checklistTemplates: ChecklistAcceptanceTemplate[];
-  notificationSettings: NotificationSettings;
-  updateNotificationSettings: (patch: Partial<NotificationSettings>) => void;
-  desktopNotificationsEnabled: boolean;
-  desktopNotificationPermission: NotificationPermission | 'unsupported';
-  toggleDesktopNotifications: () => Promise<boolean>;
-  sendTestDesktopNotification: () => void;
-  addProject: (project: Omit<ProjectItem, 'id'> & { id?: string }) => ProjectItem;
-  updateProject: (projectId: string, updates: Partial<ProjectItem>) => void;
-  deleteProject: (projectId: string) => void;
-
-  // 1-on-1 Direct Requests & Communication
-  sendDirectRequest: (input: {
-    kind: DirectRequestKind;
-    title: string;
-    content: string;
-    recipientId: string;
-    visibility: RequestVisibility;
-    workCategory?: WorkCategory;
-    projectId?: string;
-    taskId?: string;
-    dueDate?: string;
-    notifyChannel?: boolean;
-  }) => DirectRequest | null;
-  replyDirectRequest: (requestId: string, content: string) => void;
-  updateDirectRequestStatus: (requestId: string, status: DirectRequestStatus) => void;
-  updateDirectRequestVisibility: (requestId: string, visibility: RequestVisibility) => void;
-  deleteDirectRequest: (requestId: string) => void;
-
-  // Weekly To-Do & Acceptance Actions
-  canAssignWeeklyTodo: boolean;
-  addWeeklyTodo: (
-    todo: Omit<WeeklyTodoItem, 'id' | 'createdAt' | 'updatedAt' | 'acceptanceStatus'> & {
-      acceptanceStatus?: WeeklyTodoAcceptanceStatus;
-    }
-  ) => WeeklyTodoItem | null;
-  assignWeeklyTodos: (params: {
-    memberIds: string[];
-    weekKey: string;
-    title: string;
-    priority?: Priority;
-    projectId?: string;
-    taskId?: string;
-    checklistItemId?: string;
-    acceptanceCriteria?: string;
-  }) => number;
-  updateWeeklyTodo: (todoId: string, updates: Partial<WeeklyTodoItem>) => void;
-  deleteWeeklyTodo: (todoId: string) => void;
-  acceptWeeklyTodo: (
-    todoId: string,
-    decision: 'ACCEPTED' | 'REVISION_REQUESTED',
-    notes?: string
-  ) => void;
-  canAcceptTodo: (todo: WeeklyTodoItem) => boolean;
-  pushChecklistItemToWeeklyTodo: (params: {
-    task: TaskItem;
-    checklistItem: ChecklistItem;
-    memberId: string;
-    weekKey?: string;
-    acceptanceCriteria?: string;
-  }) => void;
-  setWorkspacePeerAcceptance: (enabled: boolean) => void;
-
-  // Checklist & Acceptance Template Actions
-  saveChecklistTemplate: (input: {
-    id?: string;
-    name: string;
-    description?: string;
-    category?: string;
-    items: ChecklistTemplateEntry[];
-  }) => ChecklistAcceptanceTemplate | null;
-  deleteChecklistTemplate: (templateId: string) => void;
-  resetChecklistTemplates: () => void;
-  injectTemplateToTask: (params: {
-    taskId: string;
-    templateId: string;
-    alsoPushWeeklyTodos?: boolean;
-    weekKey?: string;
-  }) => ChecklistItem[] | null;
-  injectTemplateToWeeklyTodos: (params: {
-    templateId: string;
-    memberId?: string;
-    memberIds?: string[];
-    weekKey: string;
-    projectId?: string;
-    taskId?: string;
-  }) => number;
-
-  // AI Import
-  applyAIImport: (data: ParsedAIData, mode: 'overwrite' | 'append') => void;
-
-  // Actions
-  moveTask: (taskId: string, targetStage: AcademicStage, newOrder?: number) => void;
-  reorderTasks: (
-    stage: AcademicStage,
-    sourceIndex: number,
-    destinationIndex: number,
-    visibleStageTaskIds?: string[]
-  ) => void;
-  reportBlocker: (
-    taskId: string,
-    blocker: BlockerInfo,
-    requestVisibility?: RequestVisibility,
-    notifyChannel?: boolean
-  ) => void;
-  resolveBlocker: (taskId: string) => void;
-  addTask: (task: Omit<TaskItem, 'id' | 'createdAt' | 'updatedAt'>) => void;
-  updateTask: (taskId: string, updates: Partial<TaskItem>) => void;
-  updateTaskProgress: (taskId: string, progress: number) => void;
-  updateTaskDates: (taskId: string, startDate?: string, deadline?: string) => void;
-  deleteTask: (taskId: string) => void;
-  generateReverseDDLPipeline: (plan: ReverseDDLForm) => void;
-  claimResource: (resourceId: string, currentUser: string, currentJob: string, hours: number) => void;
-  releaseResource: (resourceId: string) => void;
-  addResource: (res: LabResource) => void;
-  updateResource: (id: string, updates: Partial<LabResource>) => void;
-  deleteResource: (id: string) => void;
-  resetToMockData: () => void;
-  cleanSlateWipe: () => void;
-  exportDataBackup: () => void;
-  importDataBackup: (jsonStr: string) => boolean;
-  generateMyWeeklyDigest: (targetMemberId?: string) => string;
-
-  // Permissions & RBAC
-  isAdminUnlocked: boolean;
-  currentMember: LabMember;
-  currentAccessRole: AccessRole;
-  effectiveIsAdmin: boolean;
-  isSysAdmin: boolean;
-  unlockAdmin: (password: string) => Promise<boolean>;
-  lockAdmin: () => Promise<void>;
-  updateAdminPassword: (newPass: string) => Promise<boolean>;
-  requireAdminAuth: (action: () => void) => void;
-  canEditTask: (task: TaskItem) => boolean;
-  canDeleteTask: (task: TaskItem) => boolean;
-  canManageLab: () => boolean;
-  canEditMemberProfile: (memberId: string) => boolean;
-  canAssignMemberRole: (targetMember: LabMember, nextRole?: AccessRole) => boolean;
-  registerNewMember: (memberData: {
-    nameZh: string;
-    nameEn: string;
-    role: LabMember['role'];
-    email: string;
-    pin?: string;
-    preferredViews?: ViewMode[];
-    defaultView?: ViewMode;
-    accessRole?: AccessRole;
-  }) => LabMember;
-}
 
 export type LabFlowContextType = LabDataContextType & ThemeContextType & UIContextType;
 
 const LabDataContext = createContext<LabDataContextType | undefined>(undefined);
 
-const CACHE_KEYS = {
-  LANG: 'labflow_lang_v3',
-  CURRENT_USER: 'labflow_current_user_v3',
-  STAGES: 'labflow_stages_v3',
-  TASKS: 'labflow_tasks_v3',
-  PROJECTS: 'labflow_projects_v3',
-  MEMBERS: 'labflow_members_v3',
-  VENUES: 'labflow_venues_v3',
-  RESOURCES: 'labflow_resources_v3',
-  WEEKLY_TODOS: 'labflow_weekly_todos_v3',
-  DIRECT_REQUESTS: 'labflow_direct_requests_v3',
-  ALLOW_PEER_ACCEPTANCE: 'labflow_peer_acceptance_v3',
-  OUTREACH_TRACKS: 'labflow_outreach_tracks_v1',
-  CHECKLIST_TEMPLATES: 'labflow_checklist_templates_v3',
-  NOTIFICATION_SETTINGS: 'labflow_notification_settings_v3',
-  DESKTOP_NOTIFY: 'labflow_desktop_notify_v1',
-  PENDING_OFFLINE_SYNC: 'labflow_pending_offline_sync_v3',
-  LEGACY_ADMIN_PASS: 'labflow_admin_password_v3',
-  LEGACY_ADMIN_UNLOCKED: 'labflow_admin_unlocked_v3',
-};
-
-function serializeWorkspace(workspace: LabWorkspaceData): string {
-  return JSON.stringify({
-    stages: workspace.stages,
-    tasks: workspace.tasks,
-    projects: workspace.projects,
-    members: workspace.members,
-    venues: workspace.venues,
-    resources: workspace.resources,
-    weeklyTodos: workspace.weeklyTodos || [],
-    directRequests: sanitizeDirectRequests(workspace.directRequests),
-    allowPeerAcceptance: Boolean(workspace.allowPeerAcceptance),
-    outreachTracks: sanitizeOutreachTracks(workspace.outreachTracks),
-    checklistTemplates: sanitizeChecklistTemplates(workspace.checklistTemplates),
-    notificationSettings: sanitizeNotificationSettings(workspace.notificationSettings),
-  });
-}
 
 const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const {
@@ -398,6 +161,8 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
   const [currentUserId, setCurrentUserId] = useState<string>('');
   const [isAuthenticatedSession, setIsAuthenticatedSession] = useState<boolean>(false);
   const [resources, setResources] = useState<LabResource[]>(INITIAL_RESOURCES);
+  const [resourceMovements, setResourceMovements] = useState<ResourceMovement[]>([]);
+  const [literatureItems, setLiteratureItems] = useState<LiteratureItem[]>([]);
   const [weeklyTodos, setWeeklyTodos] = useState<WeeklyTodoItem[]>(() =>
     createInitialWeeklyTodos()
   );
@@ -430,6 +195,8 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
 
   const serverRevisionRef = useRef<number>(0);
   const lastSyncedSerializedRef = useRef<string>('');
+  const lastSyncedSnapshotRef = useRef<LabWorkspaceData | null>(null);
+  const mergeRetryCountRef = useRef<number>(0);
   const syncInFlightRef = useRef<boolean>(false);
   const pendingResyncRef = useRef<boolean>(false);
   const notifiedOfflineRef = useRef<boolean>(false);
@@ -447,6 +214,7 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
     members: LAB_MEMBERS,
     venues: DEFAULT_VENUES,
     resources: INITIAL_RESOURCES,
+    resourceMovements: [],
     weeklyTodos: [],
     directRequests: [],
     allowPeerAcceptance: false,
@@ -462,6 +230,8 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
     members,
     venues,
     resources,
+    resourceMovements,
+    literatureItems,
     weeklyTodos,
     directRequests,
     allowPeerAcceptance,
@@ -479,14 +249,15 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
     } catch {}
   }, []);
 
-  const applyServerSnapshot = useCallback((snapshot: LabWorkspaceData) => {
-    lastSyncedSerializedRef.current = serializeWorkspace(snapshot);
+  const applyWorkspaceSnapshot = useCallback((snapshot: LabWorkspaceData) => {
     setStages(snapshot.stages);
     setTasks(snapshot.tasks);
     setProjects(snapshot.projects);
     setMembers(snapshot.members);
     setVenues(snapshot.venues);
     setResources(snapshot.resources);
+    setResourceMovements(sanitizeResourceMovements(snapshot.resourceMovements));
+    setLiteratureItems(sanitizeLiteratureItems(snapshot.literatureItems));
     setWeeklyTodos(sanitizeWeeklyTodos(snapshot.weeklyTodos));
     setDirectRequests(sanitizeDirectRequests(snapshot.directRequests));
     setAllowPeerAcceptance(Boolean(snapshot.allowPeerAcceptance));
@@ -494,6 +265,36 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
     setChecklistTemplates(sanitizeChecklistTemplates(snapshot.checklistTemplates));
     setNotificationSettings(sanitizeNotificationSettings(snapshot.notificationSettings));
   }, []);
+
+  const applyServerSnapshot = useCallback(
+    (snapshot: LabWorkspaceData) => {
+      lastSyncedSnapshotRef.current = structuredClone(snapshot);
+      lastSyncedSerializedRef.current = serializeWorkspace(snapshot);
+      applyWorkspaceSnapshot(snapshot);
+    },
+    [applyWorkspaceSnapshot]
+  );
+
+  const refreshWorkspaceFromServer = useCallback(async () => {
+    try {
+      const res = await fetch('/api/labflow', { cache: 'no-store' });
+      if (!res.ok) return;
+      const payload = (await res.json()) as {
+        data: LabWorkspaceData;
+        revision: number;
+        updatedAt?: string;
+        storageMode: StorageMode;
+        isAdminUnlocked?: boolean;
+      };
+      serverRevisionRef.current = payload.revision;
+      setStorageMode(payload.storageMode);
+      setIsAdminUnlocked(Boolean(payload.isAdminUnlocked));
+      if (payload.updatedAt) setLastSyncedAt(payload.updatedAt);
+      applyServerSnapshot(payload.data);
+    } catch {
+      // Keep the current local snapshot; the next mutation will retry.
+    }
+  }, [applyServerSnapshot]);
 
   const formatSyncError = useCallback((code?: string, fallbackMsg?: string) => {
     const isZh = languageRef.current === 'zh';
@@ -551,6 +352,8 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
         const cachedMembers = localStorage.getItem(CACHE_KEYS.MEMBERS);
         const cachedVenues = localStorage.getItem(CACHE_KEYS.VENUES);
         const cachedResources = localStorage.getItem(CACHE_KEYS.RESOURCES);
+        const cachedMovements = localStorage.getItem(CACHE_KEYS.RESOURCE_MOVEMENTS);
+        const cachedLiterature = localStorage.getItem(CACHE_KEYS.LITERATURE_ITEMS);
         const cachedTodos = localStorage.getItem(CACHE_KEYS.WEEKLY_TODOS);
         const cachedRequests = localStorage.getItem(CACHE_KEYS.DIRECT_REQUESTS);
         const cachedPeerAcc = localStorage.getItem(CACHE_KEYS.ALLOW_PEER_ACCEPTANCE);
@@ -568,6 +371,12 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
         }
         if (cachedVenues) setVenues(JSON.parse(cachedVenues));
         if (cachedResources) setResources(JSON.parse(cachedResources));
+        if (cachedMovements) {
+          setResourceMovements(sanitizeResourceMovements(JSON.parse(cachedMovements)));
+        }
+        if (cachedLiterature) {
+          setLiteratureItems(sanitizeLiteratureItems(JSON.parse(cachedLiterature)));
+        }
         if (cachedTodos) setWeeklyTodos(sanitizeWeeklyTodos(JSON.parse(cachedTodos)));
         if (cachedRequests) setDirectRequests(sanitizeDirectRequests(JSON.parse(cachedRequests)));
         if (cachedPeerAcc !== null) setAllowPeerAcceptance(cachedPeerAcc === 'true');
@@ -600,6 +409,7 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
           updatedAt?: string;
           storageMode: StorageMode;
           isAdminUnlocked?: boolean;
+          viewer?: { id: string } | null;
         };
 
         if (cancelled) return;
@@ -609,9 +419,38 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
         if (payload.updatedAt) setLastSyncedAt(payload.updatedAt);
 
         if (hasPendingOfflineSync && hasCachedWorkspace) {
-          // Keep unsynced local edits and let sync effect flush them to server
-          lastSyncedSerializedRef.current = serializeWorkspace(payload.data);
-          setSyncStatus('syncing');
+          // Never rebase stale offline edits onto a newer server snapshot and
+          // silently overwrite other members. Keep a recoverable backup and
+          // let the authoritative server snapshot win.
+          try {
+            saveRecoveryBackup('offline-edits-superseded', {
+                stages: localStorage.getItem(CACHE_KEYS.STAGES),
+                tasks: localStorage.getItem(CACHE_KEYS.TASKS),
+                projects: localStorage.getItem(CACHE_KEYS.PROJECTS),
+                members: localStorage.getItem(CACHE_KEYS.MEMBERS),
+                venues: localStorage.getItem(CACHE_KEYS.VENUES),
+                resources: localStorage.getItem(CACHE_KEYS.RESOURCES),
+                resourceMovements: localStorage.getItem(CACHE_KEYS.RESOURCE_MOVEMENTS),
+                literatureItems: localStorage.getItem(CACHE_KEYS.LITERATURE_ITEMS),
+                weeklyTodos: localStorage.getItem(CACHE_KEYS.WEEKLY_TODOS),
+                directRequests: localStorage.getItem(CACHE_KEYS.DIRECT_REQUESTS),
+                outreachTracks: localStorage.getItem(CACHE_KEYS.OUTREACH_TRACKS),
+                checklistTemplates: localStorage.getItem(CACHE_KEYS.CHECKLIST_TEMPLATES),
+                notificationSettings: localStorage.getItem(CACHE_KEYS.NOTIFICATION_SETTINGS),
+            });
+            localStorage.removeItem(CACHE_KEYS.PENDING_OFFLINE_SYNC);
+          } catch {}
+          applyServerSnapshot(payload.data);
+          addToast(
+            languageRef.current === 'zh'
+              ? '检测到离线修改：已保留本地备份，并加载服务器最新版本'
+              : 'Offline edits detected: local backup kept; latest server version loaded',
+            languageRef.current === 'zh'
+              ? '服务器版本优先，避免覆盖其他成员的修改'
+              : 'Server version wins to avoid clobbering other members',
+            'warning'
+          );
+          setSyncStatus('synced');
         } else {
           applyServerSnapshot(payload.data);
           try {
@@ -622,12 +461,9 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
           setSyncStatus('synced');
         }
 
-        const memberSource =
-          hasPendingOfflineSync && hasCachedWorkspace
-            ? latestWorkspaceRef.current.members
-            : payload.data.members;
-        const matched = savedUserId
-          ? memberSource.find((m) => m.id === savedUserId)
+        const memberSource = payload.data.members;
+        const matched = payload.viewer?.id
+          ? memberSource.find((m) => m.id === payload.viewer?.id)
           : undefined;
         if (matched) {
           setCurrentUserId(matched.id);
@@ -667,7 +503,7 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
     return () => {
       cancelled = true;
     };
-  }, [applyServerSnapshot, formatSyncError, setViewMode, setWorkspaceScope]);
+  }, [addToast, applyServerSnapshot, formatSyncError, setViewMode, setWorkspaceScope]);
 
   // Persist active authenticated member selection locally
   useEffect(() => {
@@ -715,24 +551,78 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
             updatedAt?: string;
           };
           if (conflictBody.data && typeof conflictBody.revision === 'number') {
+            const serverData = conflictBody.data;
+            const merged = mergeWorkspaceData(
+              lastSyncedSnapshotRef.current,
+              payloadData,
+              serverData
+            );
             serverRevisionRef.current = conflictBody.revision;
             if (conflictBody.updatedAt) setLastSyncedAt(conflictBody.updatedAt);
-            applyServerSnapshot(conflictBody.data);
-            try {
-              localStorage.removeItem(CACHE_KEYS.PENDING_OFFLINE_SYNC);
-            } catch {}
-            setLastSyncError(null);
-            notifiedOfflineRef.current = false;
-            addToast(
+            lastSyncedSnapshotRef.current = structuredClone(serverData);
+            lastSyncedSerializedRef.current = serializeWorkspace(serverData);
+            latestWorkspaceRef.current = merged.data;
+            applyWorkspaceSnapshot(merged.data);
+
+            if (mergeRetryCountRef.current < 3) {
+              mergeRetryCountRef.current += 1;
+              setSyncStatus('syncing');
+              addToast(
+                languageRef.current === 'zh'
+                  ? merged.conflicts.length > 0
+                    ? `检测到并发修改，已合并独立字段；${merged.conflicts.length} 处冲突保留本地值，正在重试保存`
+                    : '检测到并发修改，已自动合并并重试保存'
+                  : merged.conflicts.length > 0
+                  ? `Merged concurrent edits; kept local values for ${merged.conflicts.length} conflict(s), retrying`
+                  : 'Merged concurrent edits and retrying save',
+                '',
+                merged.conflicts.length > 0 ? 'warning' : 'info'
+              );
+              setTimeout(() => {
+                void flushWorkspaceToServer();
+              }, 0);
+              return true;
+            }
+
+            setSyncStatus('offline');
+            setLastSyncError(
               languageRef.current === 'zh'
-                ? '检测到其他协作成员更新了工作区，已同步最新数据'
-                : 'Synced newer workspace changes from another session',
-              '',
-              'info'
+                ? '并发冲突合并重试次数过多，已将本地版本保留在缓存中'
+                : 'Too many concurrent merge retries; local version kept in cache'
             );
+            try {
+              localStorage.setItem(CACHE_KEYS.PENDING_OFFLINE_SYNC, '1');
+            } catch {}
+            return false;
           }
           setSyncStatus('synced');
           return true;
+        }
+
+        if (res.status === 401 || res.status === 403 || res.status === 428) {
+          // The server refused this snapshot (session gone, forbidden change, or
+          // no base revision). Resending it can never succeed and would block
+          // every later save, so back it up and reload the server copy.
+          let reason = `HTTP ${res.status}`;
+          try {
+            const body = (await res.json()) as { error?: string };
+            if (body.error) reason = body.error;
+          } catch {}
+          saveRecoveryBackup(reason, payloadData);
+          try {
+            localStorage.removeItem(CACHE_KEYS.PENDING_OFFLINE_SYNC);
+          } catch {}
+          mergeRetryCountRef.current = 0;
+          setLastSyncError(null);
+          addToast(
+            languageRef.current === 'zh'
+              ? '服务器拒绝了这次修改，已恢复为服务器版本'
+              : 'The server rejected this change; restored the server version',
+            reason,
+            'warning'
+          );
+          await refreshWorkspaceFromServer();
+          return false;
         }
 
         if (!res.ok) {
@@ -765,9 +655,13 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
           revision: number;
           updatedAt?: string;
           storageMode: StorageMode;
+          data?: LabWorkspaceData;
         };
         serverRevisionRef.current = saved.revision;
-        lastSyncedSerializedRef.current = payloadSerialized;
+        const syncedData = saved.data || payloadData;
+        lastSyncedSnapshotRef.current = structuredClone(syncedData);
+        lastSyncedSerializedRef.current = serializeWorkspace(syncedData);
+        mergeRetryCountRef.current = 0;
         if (saved.updatedAt) setLastSyncedAt(saved.updatedAt);
         setStorageMode(saved.storageMode);
         setLastSyncError(null);
@@ -816,7 +710,7 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
         }
       }
     },
-    [applyServerSnapshot, addToast, formatSyncError]
+    [applyWorkspaceSnapshot, addToast, formatSyncError, refreshWorkspaceFromServer]
   );
 
   const retryServerSync = useCallback(() => {
@@ -834,6 +728,8 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
       members,
       venues,
       resources,
+      resourceMovements,
+      literatureItems,
       weeklyTodos,
       directRequests,
       allowPeerAcceptance,
@@ -849,6 +745,8 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
       localStorage.setItem(CACHE_KEYS.MEMBERS, JSON.stringify(members));
       localStorage.setItem(CACHE_KEYS.VENUES, JSON.stringify(venues));
       localStorage.setItem(CACHE_KEYS.RESOURCES, JSON.stringify(resources));
+      localStorage.setItem(CACHE_KEYS.RESOURCE_MOVEMENTS, JSON.stringify(resourceMovements));
+      localStorage.setItem(CACHE_KEYS.LITERATURE_ITEMS, JSON.stringify(literatureItems));
       localStorage.setItem(CACHE_KEYS.WEEKLY_TODOS, JSON.stringify(weeklyTodos));
       localStorage.setItem(CACHE_KEYS.DIRECT_REQUESTS, JSON.stringify(directRequests));
       localStorage.setItem(CACHE_KEYS.ALLOW_PEER_ACCEPTANCE, allowPeerAcceptance ? 'true' : 'false');
@@ -889,6 +787,8 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
     members,
     venues,
     resources,
+    resourceMovements,
+    literatureItems,
     weeklyTodos,
     directRequests,
     allowPeerAcceptance,
@@ -914,11 +814,13 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
         data: latestWorkspaceRef.current,
         expectedRevision: serverRevisionRef.current,
       });
+      const bodyBytes =
+        typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(body).length : body.length;
       void fetch('/api/labflow', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body,
-        keepalive: body.length < 60_000,
+        keepalive: bodyBytes < 60_000,
       }).catch(() => {});
     };
 
@@ -1112,13 +1014,19 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
     [notificationSettings.enabled]
   );
 
-  // Lightweight multi-user background polling every 12s when tab is active
+  // Lightweight multi-user background polling every 12s + immediate sync on tab focus
   useEffect(() => {
     if (!isHydrated) return;
 
-    const timer = setInterval(async () => {
+    let lastPollAt = 0;
+    let pollInFlight = false;
+    const pollServerWorkspace = async (force = false) => {
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
-      if (syncInFlightRef.current || pendingResyncRef.current) return;
+      if (pollInFlight || syncInFlightRef.current || pendingResyncRef.current) return;
+      const now = Date.now();
+      if (!force && now - lastPollAt < 3000) return;
+      lastPollAt = now;
+      pollInFlight = true;
 
       try {
         const res = await fetch('/api/labflow', { cache: 'no-store' });
@@ -1166,10 +1074,28 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
         }
       } catch {
         // Keep current status on transient polling failures
+      } finally {
+        pollInFlight = false;
       }
-    }, 12000);
+    };
 
-    return () => clearInterval(timer);
+    const timer = setInterval(() => {
+      void pollServerWorkspace(true);
+    }, 12000);
+    const handleVisibilityPoll = () => {
+      if (document.visibilityState === 'visible') void pollServerWorkspace();
+    };
+    const handleFocusPoll = () => {
+      void pollServerWorkspace();
+    };
+    document.addEventListener('visibilitychange', handleVisibilityPoll);
+    window.addEventListener('focus', handleFocusPoll);
+
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', handleVisibilityPoll);
+      window.removeEventListener('focus', handleFocusPoll);
+    };
   }, [isHydrated, applyServerSnapshot, fireBrowserNotification, flushWorkspaceToServer]);
 
   // Current Member & RBAC Derivation
@@ -1257,14 +1183,26 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
   }, [localizedView.directRequests, currentUserId]);
 
   // Admin Session Actions (Server-Side Auth)
-  const unlockAdmin = async (password: string): Promise<boolean> => {
+  const unlockAdmin = async (password: string, memberId?: string): Promise<boolean> => {
     try {
       const res = await fetch('/api/auth/admin', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password }),
+        body: JSON.stringify({ password, memberId }),
       });
 
+      if (res.status === 423) {
+        const locked = (await res.json().catch(() => ({}))) as { retryAfterSeconds?: number };
+        const minutes = Math.max(1, Math.ceil((locked.retryAfterSeconds || 60) / 60));
+        addToast(
+          language === 'zh' ? '管理员登录已临时锁定' : 'Admin sign-in temporarily locked',
+          language === 'zh'
+            ? `连续输错次数过多，请 ${minutes} 分钟后再试`
+            : `Too many failed attempts; try again in ${minutes} min`,
+          'error'
+        );
+        return false;
+      }
       if (!res.ok) return false;
       const body = (await res.json()) as { unlocked?: boolean };
       if (!body.unlocked) return false;
@@ -1289,11 +1227,24 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
   };
 
   const lockAdmin = async (): Promise<void> => {
+    // Save pending admin edits while the admin session still exists.
+    await flushWorkspaceToServer();
     setIsAdminUnlocked(false);
+    let memberSignedOut = false;
     try {
-      await fetch('/api/auth/admin', { method: 'DELETE' });
+      const res = await fetch('/api/auth/admin', { method: 'DELETE' });
+      const body = (await res.json().catch(() => ({}))) as { memberSignedOut?: boolean };
+      memberSignedOut = Boolean(body.memberSignedOut);
     } catch {}
     addToast(t.adminLocked, '', 'info');
+    if (memberSignedOut) {
+      // PI accounts sign in with the admin password, so their session ends too.
+      setIsAuthenticatedSession(false);
+      setCurrentUserId('');
+      clearCachedWorkspace();
+    }
+    // Replace the unfiltered admin view with what this session may still see.
+    await refreshWorkspaceFromServer();
   };
 
   const updateAdminPassword = async (newPass: string): Promise<boolean> => {
@@ -1389,57 +1340,79 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
     [effectiveIsAdmin, currentAccessRole]
   );
 
-  const registerNewMember = (data: {
+  const registerNewMember = async (data: {
+    inviteToken: string;
     nameZh: string;
     nameEn: string;
-    role: LabMember['role'];
-    email: string;
-    pin?: string;
+    pin: string;
     preferredViews?: ViewMode[];
     defaultView?: ViewMode;
-    accessRole?: AccessRole;
-  }): LabMember => {
-    const id = `member-${Date.now()}`;
-    const defaultAccess: AccessRole =
-      data.accessRole || (data.role === 'VISITING_SCHOLAR' ? 'AUDITOR_GUEST' : 'STUDENT_RA');
-    const displayName =
-      language === 'en' ? data.nameEn || data.nameZh : data.nameZh || data.nameEn;
-    const roleTitles = getRoleDefaultTitles(data.role);
-    const cleanViews = sanitizePreferredViews(data.preferredViews);
-    const resolvedDefaultView =
-      data.defaultView && cleanViews.includes(data.defaultView)
-        ? data.defaultView
-        : cleanViews[0] || 'kanban';
-    const hashedPin = data.pin && data.pin.trim() ? hashMemberPin(data.pin) : undefined;
+  }): Promise<LabMember | null> => {
+    try {
+      const res = await fetch('/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          inviteToken: data.inviteToken,
+          nameZh: data.nameZh,
+          nameEn: data.nameEn,
+          pin: data.pin,
+          preferredViews: data.preferredViews,
+          defaultView: data.defaultView,
+        }),
+      });
+      const body = (await res.json()) as {
+        ok?: boolean;
+        member?: LabMember;
+        revision?: number;
+        error?: string;
+      };
+      if (!res.ok || !body.member) {
+        const inviteErrors: Record<string, [string, string]> = {
+          INVITE_EXPIRED: ['邀请链接已过期，请联系管理员重新发送', 'This invite has expired; ask a lab admin to resend it'],
+          INVITE_USED: ['该邀请链接已被使用', 'This invite link has already been used'],
+          INVITE_REVOKED: ['该邀请已被撤销', 'This invite was revoked'],
+          INVITE_INVALID: ['邀请链接无效', 'This invite link is not valid'],
+          EMAIL_ALREADY_EXISTS: ['该邮箱已注册，请直接登录', 'This email is already registered; sign in instead'],
+        };
+        const mapped = inviteErrors[body.error || ''];
+        addToast(
+          language === 'zh' ? '注册失败' : 'Registration failed',
+          mapped
+            ? mapped[language === 'zh' ? 0 : 1]
+            : body.error || (language === 'zh' ? '请稍后重试' : 'Please try again'),
+          'error'
+        );
+        return null;
+      }
 
-    const newMember: LabMember = {
-      id,
-      nameZh: data.nameZh,
-      nameEn: data.nameEn || data.nameZh,
-      role: data.role,
-      accessRole: defaultAccess,
-      titleZh: roleTitles.titleZh,
-      titleEn: roleTitles.titleEn,
-      avatar: generateInitialsAvatar(displayName, id),
-      email: data.email || `${id}@labflow.edu`,
-      pin: hashedPin,
-      preferredViews: cleanViews,
-      defaultView: resolvedDefaultView,
-    };
-    setMembers((prev) => [...prev, newMember]);
-    setCurrentUserId(id);
-    setIsAuthenticatedSession(true);
-    setWorkspaceScope('MINE');
-    setFilterMemberId('all');
-    setViewMode(resolvedDefaultView);
-    addToast(t.welcomeMember, getMemberDisplayName(newMember, language), 'success');
-    return newMember;
+      const newMember = body.member;
+      if (typeof body.revision === 'number') serverRevisionRef.current = body.revision;
+      setMembers((prev) => [
+        ...prev.filter((member) => member.id !== newMember.id),
+        newMember,
+      ]);
+      setCurrentUserId(newMember.id);
+      setIsAuthenticatedSession(true);
+      setWorkspaceScope('MINE');
+      setFilterMemberId('all');
+      setViewMode(resolveMemberDefaultView(newMember));
+      addToast(t.welcomeMember, getMemberDisplayName(newMember, language), 'success');
+      await refreshWorkspaceFromServer();
+      return newMember;
+    } catch {
+      addToast(
+        language === 'zh' ? '注册失败' : 'Registration failed',
+        language === 'zh' ? '无法连接服务器' : 'Could not reach the server',
+        'error'
+      );
+      return null;
+    }
   };
 
   const loginAsMember = async (
     memberId: string,
-    pin: string,
-    newPinIfUnset?: string
+    pin: string
   ): Promise<{ ok: boolean; error?: string }> => {
     const target = members.find((m) => m.id === memberId);
     if (!target) {
@@ -1448,7 +1421,7 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
 
     const targetRole = deriveAccessRole(target);
     if (targetRole === 'ADMIN_PI') {
-      const unlocked = await unlockAdmin(pin);
+      const unlocked = await unlockAdmin(pin, target.id);
       if (!unlocked) {
         return {
           ok: false,
@@ -1460,51 +1433,100 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
       setWorkspaceScope('MINE');
       setFilterMemberId('all');
       setViewMode(resolveMemberDefaultView(target));
+      await refreshWorkspaceFromServer();
       return { ok: true };
     }
 
-    if (hasMemberPin(target)) {
-      if (!verifyMemberPin(pin, target.pin)) {
-        return {
-          ok: false,
-          error: language === 'zh' ? '个人密码 / PIN 错误' : 'Incorrect personal PIN',
+    try {
+      const res = await fetch('/api/auth/member', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          memberId: target.id,
+          pin,
+        }),
+      });
+      const body = (await res.json()) as {
+        ok?: boolean;
+        member?: LabMember;
+        revision?: number;
+        error?: string;
+        retryAfterSeconds?: number;
+        failuresRemaining?: number;
+      };
+      if (!res.ok || !body.member) {
+        const minutes = Math.max(1, Math.ceil((body.retryAfterSeconds || 60) / 60));
+        const remaining = body.failuresRemaining;
+        const errorMap: Record<string, string> = {
+          MEMBER_NOT_FOUND: language === 'zh' ? '未找到该成员账号' : 'Member not found',
+          MEMBER_LOCKED:
+            language === 'zh'
+              ? `连续输错次数过多，账号已临时锁定，请 ${minutes} 分钟后再试，或联系管理员解锁`
+              : `Too many failed attempts; this account is locked for ${minutes} min. Ask a lab admin to unlock it sooner.`,
+          INVALID_PIN:
+            language === 'zh'
+              ? `个人密码 / PIN 错误${remaining !== undefined && remaining <= 3 ? `（再错 ${remaining} 次将临时锁定）` : ''}`
+              : `Incorrect personal PIN${remaining !== undefined && remaining <= 3 ? ` (${remaining} attempt(s) left before a temporary lock)` : ''}`,
+          ADMIN_PIN_RESET_REQUIRED:
+            language === 'zh'
+              ? '该账号尚未激活，请让管理员在“成员管理”中设置 PIN'
+              : 'This profile is not activated; ask a lab admin to set its PIN in Members settings',
+          ADMIN_PASSWORD_REQUIRED:
+            language === 'zh'
+              ? '导师账号请使用管理员密码登录'
+              : 'PI accounts must sign in with the admin password',
         };
-      }
-    } else {
-      const setupPin = (newPinIfUnset || pin).trim();
-      if (setupPin.length < 4) {
         return {
           ok: false,
           error:
-            language === 'zh'
-              ? '该账号首次认领需设置至少 4 位个人密码 / PIN'
-              : 'Please set at least a 4-character personal PIN for first-time sign-in',
+            errorMap[body.error || ''] ||
+            (language === 'zh' ? '登录失败，请重试' : 'Sign in failed, please retry'),
         };
       }
-      const hashed = hashMemberPin(setupPin);
-      setMembers((prev) => prev.map((m) => (m.id === target.id ? { ...m, pin: hashed } : m)));
-    }
 
-    setCurrentUserId(target.id);
-    setIsAuthenticatedSession(true);
-    setWorkspaceScope('MINE');
-    setFilterMemberId('all');
-    setViewMode(resolveMemberDefaultView(target));
-    addToast(
-      language === 'zh' ? '已进入个人工作台' : 'Signed In',
-      language === 'zh' ? target.nameZh : target.nameEn,
-      'success'
-    );
-    return { ok: true };
+      const loggedInMember = body.member;
+      if (typeof body.revision === 'number') serverRevisionRef.current = body.revision;
+      setMembers((prev) =>
+        prev.map((member) =>
+          member.id === loggedInMember.id ? loggedInMember : member
+        )
+      );
+      setCurrentUserId(loggedInMember.id);
+      setIsAuthenticatedSession(true);
+      setWorkspaceScope('MINE');
+      setFilterMemberId('all');
+      setViewMode(resolveMemberDefaultView(loggedInMember));
+      addToast(
+        language === 'zh' ? '已进入个人工作台' : 'Signed In',
+        language === 'zh' ? loggedInMember.nameZh : loggedInMember.nameEn,
+        'success'
+      );
+      await refreshWorkspaceFromServer();
+      return { ok: true };
+    } catch {
+      return {
+        ok: false,
+        error: language === 'zh' ? '无法连接登录服务' : 'Could not reach auth service',
+      };
+    }
   };
 
   const logoutMember = () => {
-    if (isAdminUnlocked) {
-      void lockAdmin();
-    }
-    try {
-      localStorage.removeItem(CACHE_KEYS.CURRENT_USER);
-    } catch {}
+    const adminWasUnlocked = isAdminUnlocked;
+    void (async () => {
+      await flushWorkspaceToServer();
+      await Promise.all([
+        adminWasUnlocked
+          ? fetch('/api/auth/admin', { method: 'DELETE' }).catch(() => undefined)
+          : undefined,
+        fetch('/api/auth/member', { method: 'DELETE' }).catch(() => undefined),
+      ]);
+      // Shared lab computers: leave no workspace copy behind, then reload the
+      // anonymous member directory into memory.
+      clearCachedWorkspace();
+      await refreshWorkspaceFromServer();
+    })();
+    setIsAdminUnlocked(false);
     setIsAuthenticatedSession(false);
     setCurrentUserId('');
     setWorkspaceScope('MINE');
@@ -1534,7 +1556,10 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
     );
   };
 
-  const updateMyPin = (currentPin: string, nextPin: string): { ok: boolean; error?: string } => {
+  const updateMyPin = async (
+    currentPin: string,
+    nextPin: string
+  ): Promise<{ ok: boolean; error?: string }> => {
     const cleanNext = nextPin.trim();
     if (cleanNext.length < 4) {
       return {
@@ -1542,18 +1567,40 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
         error: language === 'zh' ? '新密码 / PIN 至少需要 4 位' : 'PIN must be at least 4 characters',
       };
     }
-    if (hasMemberPin(currentMember) && !verifyMemberPin(currentPin, currentMember.pin)) {
+    try {
+      const res = await fetch('/api/auth/member', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ currentPin, nextPin: cleanNext }),
+      });
+      const body = (await res.json()) as { ok?: boolean; revision?: number; error?: string };
+      if (!res.ok || !body.ok) {
+        return {
+          ok: false,
+          error:
+            body.error === 'INVALID_PIN'
+              ? language === 'zh'
+                ? '当前密码 / PIN 不正确'
+                : 'Current PIN does not match'
+              : body.error || (language === 'zh' ? '密码更新失败' : 'PIN update failed'),
+        };
+      }
+      setMembers((prev) =>
+        prev.map((member) =>
+          member.id === currentUserId
+            ? { ...member, pin: undefined, hasPin: true }
+            : member
+        )
+      );
+      if (typeof body.revision === 'number') serverRevisionRef.current = body.revision;
+      addToast(language === 'zh' ? '个人密码 / PIN 已更新' : 'Personal PIN updated', '', 'success');
+      return { ok: true };
+    } catch {
       return {
         ok: false,
-        error: language === 'zh' ? '当前密码 / PIN 不正确' : 'Current PIN does not match',
+        error: language === 'zh' ? '无法连接服务器' : 'Could not reach the server',
       };
     }
-    const hashed = hashMemberPin(cleanNext);
-    setMembers((prev) =>
-      prev.map((m) => (m.id === currentUserId ? { ...m, pin: hashed } : m))
-    );
-    addToast(language === 'zh' ? '个人密码 / PIN 已更新' : 'Personal PIN updated', '', 'success');
-    return { ok: true };
   };
 
   // Member Management
@@ -1855,12 +1902,14 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
         ? projects.find((p) => p.id === todo.projectId)
         : undefined;
       const task = todo.taskId ? tasks.find((tItem) => tItem.id === todo.taskId) : undefined;
+      const targetMember = members.find((member) => member.id === todo.memberId);
       return canAcceptWeeklyTodo({
         todo,
         project,
         task,
         currentUserId,
         currentAccessRole,
+        targetAccessRole: targetMember ? deriveAccessRole(targetMember) : undefined,
         effectiveIsAdmin,
         isAdminUnlocked,
         allowPeerAcceptance,
@@ -1869,6 +1918,7 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
     [
       projects,
       tasks,
+      members,
       currentUserId,
       currentAccessRole,
       effectiveIsAdmin,
@@ -1909,7 +1959,10 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
       updatedAt: now,
     };
     setWeeklyTodos((prev) => [newTodo, ...prev]);
-    if (newTodo.taskId && newTodo.checklistItemId) {
+    const newTodoTask = newTodo.taskId
+      ? tasks.find((item) => item.id === newTodo.taskId)
+      : undefined;
+    if (newTodoTask && newTodo.checklistItemId && canEditTask(newTodoTask)) {
       setTasks((prev) => applyTodoToggleToTasks(prev, newTodo, newTodo.done));
     }
     addToast(
@@ -2032,6 +2085,14 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
   const updateWeeklyTodo = (todoId: string, updates: Partial<WeeklyTodoItem>) => {
     const existing = weeklyTodos.find((item) => item.id === todoId);
     if (!existing) return;
+    if (existing.acceptanceStatus === 'ACCEPTED' && !effectiveIsAdmin) {
+      addToast(
+        language === 'zh' ? '已验收的待办不可修改' : 'Accepted items are read-only',
+        language === 'zh' ? '如需修改，请联系验收人或管理员' : 'Ask the reviewer or an admin to reopen it',
+        'info'
+      );
+      return;
+    }
     const now = new Date().toISOString();
     const nextDone = updates.done !== undefined ? updates.done : existing.done;
     let nextStatus = updates.acceptanceStatus ?? existing.acceptanceStatus;
@@ -2052,7 +2113,15 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
     };
 
     setWeeklyTodos((prev) => prev.map((item) => (item.id === todoId ? updatedItem : item)));
-    if (updates.done !== undefined && existing.taskId && existing.checklistItemId) {
+    const existingTask = existing.taskId
+      ? tasks.find((item) => item.id === existing.taskId)
+      : undefined;
+    if (
+      updates.done !== undefined &&
+      existingTask &&
+      existing.checklistItemId &&
+      canEditTask(existingTask)
+    ) {
       setTasks((prev) => applyTodoToggleToTasks(prev, updatedItem, nextDone));
     }
   };
@@ -2093,7 +2162,10 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
     };
 
     setWeeklyTodos((prev) => prev.map((item) => (item.id === todoId ? updatedItem : item)));
-    if (target.taskId && target.checklistItemId) {
+    const linkedTask = target.taskId
+      ? tasks.find((item) => item.id === target.taskId)
+      : undefined;
+    if (linkedTask && target.checklistItemId && canEditTask(linkedTask)) {
       setTasks((prev) => applyTodoToggleToTasks(prev, updatedItem, nextDone));
     }
     if (decision === 'ACCEPTED') {
@@ -3048,6 +3120,13 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
     currentJob: string,
     hours: number
   ) => {
+    const holder = members.find(
+      (member) =>
+        member.nameEn === currentUser ||
+        member.nameZh === currentUser ||
+        member.email === currentUser
+    );
+    const holderId = holder?.id || currentUserId;
     setResources((prev) =>
       prev.map((r) =>
         r.id === resourceId
@@ -3055,6 +3134,7 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
               ...r,
               status: 'OCCUPIED',
               currentUser,
+              currentUserId: holderId,
               currentJob,
               remainingHours: hours,
               vramUtilPercent: r.type === 'GPU' ? 88 : 50,
@@ -3062,6 +3142,16 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
             }
           : r
       )
+    );
+    setResourceMovements((prev) =>
+      appendResourceMovement(prev, {
+        resourceId,
+        type: 'CLAIM',
+        actorId: currentUserId,
+        actorName: currentMember.nameEn || currentMember.nameZh || currentUser,
+        job: currentJob,
+        hoursDelta: hours,
+      })
     );
     addToast(
       language === 'zh' ? '🖥️ 算力节点已认领' : '🖥️ Resource Claimed',
@@ -3075,6 +3165,7 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
     if (!target) return;
 
     const isOwner =
+      target.currentUserId === currentUserId ||
       target.currentUser === currentMember.nameZh ||
       target.currentUser === currentMember.nameEn ||
       target.currentUser === currentMember.email;
@@ -3097,6 +3188,7 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
               ...r,
               status: 'IDLE',
               currentUser: undefined,
+              currentUserId: undefined,
               currentJob: undefined,
               remainingHours: 0,
               vramUtilPercent: 0,
@@ -3104,6 +3196,16 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
             }
           : r
       )
+    );
+    setResourceMovements((prev) =>
+      appendResourceMovement(prev, {
+        resourceId,
+        type: 'RELEASE',
+        actorId: currentUserId,
+        actorName: currentMember.nameEn || currentMember.nameZh || 'Member',
+        job: target.currentJob,
+        hoursDelta: -(target.remainingHours || 0),
+      })
     );
     addToast(
       language === 'zh' ? '🖥️ 算力节点已成功释放' : '🖥️ Resource Released',
@@ -3133,6 +3235,24 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
     addToast(language === 'zh' ? '设施已移除' : 'Resource Removed', '', 'info');
   };
 
+  const addLiteratureItem = (item: LiteratureItem) => {
+    setLiteratureItems((prev) => [...prev, item]);
+    addToast(language === 'zh' ? '文献已添加' : 'Literature Added', item.title, 'success');
+  };
+
+  const updateLiteratureItem = (id: string, updates: Partial<LiteratureItem>) => {
+    setLiteratureItems((prev) =>
+      prev.map((item) =>
+        item.id === id ? { ...item, ...updates, updatedAt: new Date().toISOString() } : item
+      )
+    );
+  };
+
+  const deleteLiteratureItem = (id: string) => {
+    setLiteratureItems((prev) => prev.filter((item) => item.id !== id));
+    addToast(language === 'zh' ? '文献已移除' : 'Literature Removed', '', 'info');
+  };
+
   // Backup & Restore
   const exportDataBackup = () => {
     const backupData = {
@@ -3144,6 +3264,8 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
       members,
       venues,
       resources,
+      resourceMovements,
+      literatureItems,
       weeklyTodos,
       directRequests,
       allowPeerAcceptance,
@@ -3201,6 +3323,12 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
         );
       }
       if (data.resources) setResources(data.resources);
+      if (Array.isArray(data.resourceMovements)) {
+        setResourceMovements(sanitizeResourceMovements(data.resourceMovements));
+      }
+      if (Array.isArray(data.literatureItems)) {
+        setLiteratureItems(sanitizeLiteratureItems(data.literatureItems));
+      }
       if (Array.isArray(data.weeklyTodos)) {
         setWeeklyTodos(sanitizeWeeklyTodos(data.weeklyTodos));
       }
@@ -3582,6 +3710,8 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
         allTasksCount: tasks.length,
         projects: visibleProjects,
         resources,
+        resourceMovements,
+        literatureItems,
         weeklyTodos: localizedView.weeklyTodos,
         directRequests: visibleDirectRequests,
         pendingRequestsForMeCount,
@@ -3631,6 +3761,9 @@ const LabDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) 
         addResource,
         updateResource,
         deleteResource,
+        addLiteratureItem,
+        updateLiteratureItem,
+        deleteLiteratureItem,
         resetToMockData,
         cleanSlateWipe,
         exportDataBackup,

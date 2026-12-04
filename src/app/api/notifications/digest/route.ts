@@ -4,7 +4,10 @@ import { ADMIN_COOKIE_NAME } from '@/lib/auth';
 import { getResolvedIntegrationSecrets } from '@/lib/integrationStore';
 import { dispatchWorkspaceDigest } from '@/lib/notificationDispatcher';
 import { getPublicWorkspaceState, isAdminSessionValid } from '@/lib/store';
+import { getRequestActor } from '@/lib/session';
+import { filterWorkspaceForViewer, type Viewer } from '@/lib/workspaceAccess';
 import { buildWorkspaceDigestReport } from '@/utils/notificationPayloads';
+import { getRequestOrigin, isSameOriginRequest } from '@/lib/requestSecurity';
 
 export const dynamic = 'force-dynamic';
 
@@ -16,7 +19,15 @@ function timingSafeMatch(provided: string, expected: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
-async function authorizeDigestTrigger(req: NextRequest): Promise<{
+/**
+ * GET is for cron only (secret header). A browser can be made to issue a
+ * cross-site GET with the admin's cookies, so GET never acts on an admin
+ * session; the Settings button uses POST.
+ */
+async function authorizeDigestTrigger(
+  req: NextRequest,
+  options: { allowAdminSession: boolean }
+): Promise<{
   authorized: boolean;
   reason?: string;
 }> {
@@ -25,8 +36,11 @@ async function authorizeDigestTrigger(req: NextRequest): Promise<{
     await getResolvedIntegrationSecrets(),
   ];
 
-  const isAdmin = await isAdminSessionValid(tokenCookie);
+  const isAdmin = options.allowAdminSession && (await isAdminSessionValid(tokenCookie));
   if (isAdmin) {
+    if (!isSameOriginRequest(req)) {
+      return { authorized: false, reason: 'Cross-origin digest trigger rejected' };
+    }
     return { authorized: true };
   }
 
@@ -34,9 +48,10 @@ async function authorizeDigestTrigger(req: NextRequest): Promise<{
   const bearer = authHeader.toLowerCase().startsWith('bearer ')
     ? authHeader.slice(7).trim()
     : '';
+  // Header only: a secret in the query string ends up in access logs and
+  // browser history.
   const headerSecret = req.headers.get('x-cron-secret')?.trim() || '';
-  const querySecret = req.nextUrl.searchParams.get('secret')?.trim() || '';
-  const candidate = bearer || headerSecret || querySecret;
+  const candidate = bearer || headerSecret;
 
   if (secrets.cronSecret && timingSafeMatch(candidate, secrets.cronSecret)) {
     return { authorized: true };
@@ -57,27 +72,43 @@ async function authorizeDigestTrigger(req: NextRequest): Promise<{
 export async function GET(req: NextRequest) {
   try {
     const previewOnly = req.nextUrl.searchParams.get('preview') === '1';
+    const actor = await getRequestActor(req);
+    const viewer: Viewer | null = actor.member
+      ? {
+          id: actor.member.id,
+          accessRole: actor.member.accessRole || 'STUDENT_RA',
+          isAdmin: actor.isAdmin,
+        }
+      : actor.isAdmin
+      ? { id: 'admin', accessRole: 'ADMIN_PI', isAdmin: true }
+      : null;
     const [{ data: workspace }, secrets] = await Promise.all([
       getPublicWorkspaceState(),
       getResolvedIntegrationSecrets(),
     ]);
 
     if (previewOnly) {
-      const report = buildWorkspaceDigestReport(workspace, {
-        appUrl: secrets.appBaseUrl || req.nextUrl.origin,
-        extraRecipients: secrets.digestEmailTo,
-      });
+      if (!viewer) {
+        return NextResponse.json({ error: 'Authentication required' }, { status: 401 });
+      }
+      const report = buildWorkspaceDigestReport(
+        filterWorkspaceForViewer(workspace, viewer),
+        {
+          appUrl: secrets.appBaseUrl || getRequestOrigin(req),
+          extraRecipients: actor.isAdmin ? secrets.digestEmailTo : [],
+        }
+      );
       return NextResponse.json({ previewOnly: true, report });
     }
 
-    const auth = await authorizeDigestTrigger(req);
+    const auth = await authorizeDigestTrigger(req, { allowAdminSession: false });
     if (!auth.authorized) {
       return NextResponse.json({ error: auth.reason }, { status: 401 });
     }
 
     const { report, outcome } = await dispatchWorkspaceDigest({
       workspace,
-      appUrlOverride: secrets.appBaseUrl || req.nextUrl.origin,
+      appUrlOverride: secrets.appBaseUrl || getRequestOrigin(req),
       secretsOverride: secrets,
     });
 
@@ -91,27 +122,43 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   try {
     const body = (await req.json().catch(() => ({}))) as { previewOnly?: boolean };
+    const actor = await getRequestActor(req);
+    const viewer: Viewer | null = actor.member
+      ? {
+          id: actor.member.id,
+          accessRole: actor.member.accessRole || 'STUDENT_RA',
+          isAdmin: actor.isAdmin,
+        }
+      : actor.isAdmin
+      ? { id: 'admin', accessRole: 'ADMIN_PI', isAdmin: true }
+      : null;
     const [{ data: workspace }, secrets] = await Promise.all([
       getPublicWorkspaceState(),
       getResolvedIntegrationSecrets(),
     ]);
 
     if (body?.previewOnly) {
-      const report = buildWorkspaceDigestReport(workspace, {
-        appUrl: secrets.appBaseUrl || req.nextUrl.origin,
-        extraRecipients: secrets.digestEmailTo,
-      });
+      if (!viewer) {
+        return NextResponse.json({ error: 'Authentication required' }, { status: 401 });
+      }
+      const report = buildWorkspaceDigestReport(
+        filterWorkspaceForViewer(workspace, viewer),
+        {
+          appUrl: secrets.appBaseUrl || getRequestOrigin(req),
+          extraRecipients: actor.isAdmin ? secrets.digestEmailTo : [],
+        }
+      );
       return NextResponse.json({ previewOnly: true, report });
     }
 
-    const auth = await authorizeDigestTrigger(req);
+    const auth = await authorizeDigestTrigger(req, { allowAdminSession: true });
     if (!auth.authorized) {
       return NextResponse.json({ error: auth.reason }, { status: 403 });
     }
 
     const { report, outcome } = await dispatchWorkspaceDigest({
       workspace,
-      appUrlOverride: secrets.appBaseUrl || req.nextUrl.origin,
+      appUrlOverride: secrets.appBaseUrl || getRequestOrigin(req),
       secretsOverride: secrets,
     });
 

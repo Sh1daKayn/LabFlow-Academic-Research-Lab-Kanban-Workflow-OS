@@ -1,0 +1,11 @@
+{
+  "notes": "Public mutations require an explicit, expiring exception. Add a reason and a review date; the linter fails once the date passes.",
+  "apiPublicMutations": [
+    {
+      "file": "src/app/api/auth/register/route.ts",
+      "exportName": "POST",
+      "reason": "Invite-gated registration: requires a single-use, expiring invite token issued by a lab manager (registerWithInvite); role and email come from the invite; rate-limited 20/hour per client.",
+      "expires": "2027-06-30"
+    }
+  ]
+}
